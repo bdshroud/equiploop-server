@@ -1,10 +1,10 @@
-import Stripe from "stripe";
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/db.js";
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "sk_test_placeholder", {
-  apiVersion: "2024-06-20",
-});
+import {
+  fromStripeAmount,
+  getStripeClient,
+  isStripeConfigured,
+} from "../services/stripe.service.js";
 
 // POST /api/payments/create-checkout-session
 export async function createCheckoutSession(req, res, next) {
@@ -28,7 +28,8 @@ export async function createCheckoutSession(req, res, next) {
       return res.status(404).json({ success: false, message: "Booking not found" });
     }
 
-    if (booking.customerId !== req.user.id && req.user.role !== "Admin") {
+    const isAdmin = (req.user.role || "").toLowerCase() === "admin";
+    if (booking.customerId !== req.user.id && !isAdmin) {
       return res.status(403).json({ success: false, message: "Unauthorized access to this booking" });
     }
 
@@ -38,8 +39,8 @@ export async function createCheckoutSession(req, res, next) {
 
     const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
 
-    // If Stripe secret key is test placeholder, allow mock checkout URL for seamless testing
-    if (!process.env.STRIPE_SECRET_KEY || process.env.STRIPE_SECRET_KEY === "sk_test_placeholder") {
+    // If Stripe secret key is not configured, return mock checkout URL for local dev
+    if (!isStripeConfigured()) {
       const mockSessionId = `mock_sess_${Date.now()}`;
       await bookingsCollection.updateOne(
         { _id: bookingObjId },
@@ -59,16 +60,16 @@ export async function createCheckoutSession(req, res, next) {
       });
     }
 
-    // Real Stripe Checkout Session
+    const stripe = getStripeClient();
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ["card"],
       line_items: [
         {
           price_data: {
-            currency: "usd",
+            currency: booking.depositCurrency || "usd",
             product_data: {
               name: `Rental: ${booking.equipmentTitle}`,
-              description: `${booking.totalDays} day(s) rental (${booking.startDate} to ${booking.endDate}) + Security Deposit & Service Fee`,
+              description: `${booking.totalDays} day(s) rental (${booking.startDate} to ${booking.endDate}) + Service Fee`,
               images: booking.equipmentImage ? [booking.equipmentImage] : [],
             },
             unit_amount: Math.round(Number(booking.totalAmount) * 100), // in cents
@@ -83,6 +84,7 @@ export async function createCheckoutSession(req, res, next) {
         bookingId: bookingId,
         customerId: req.user.id,
         equipmentId: booking.equipmentId,
+        isSecurityDeposit: "false",
       },
       success_url: `${clientUrl}/payment-success?session_id={CHECKOUT_SESSION_ID}&bookingId=${bookingId}`,
       cancel_url: `${clientUrl}/dashboard/rentals?payment=cancelled&bookingId=${bookingId}`,
@@ -134,6 +136,10 @@ export async function verifyPaymentSession(req, res, next) {
       }
 
       const paidAt = new Date().toISOString();
+      const depositAmount = Number(booking.depositAmount ?? booking.securityDeposit ?? 0);
+      const depositStatus = booking.depositStatus ?? (depositAmount > 0 ? "AUTHORIZED" : "NONE");
+      const depositCapturedAmount = Number(booking.depositCapturedAmount ?? 0);
+
       await bookingsCollection.updateOne(query, {
         $set: {
           paymentStatus: "Paid",
@@ -159,6 +165,11 @@ export async function verifyPaymentSession(req, res, next) {
             rentalFee: booking.rentalFee,
             serviceFee: booking.serviceFee,
             securityDeposit: booking.securityDeposit,
+            depositAmount,
+            depositCurrency: booking.depositCurrency || "usd",
+            depositPaymentIntentId: booking.depositPaymentIntentId || null,
+            depositStatus,
+            depositCapturedAmount,
             stripeSessionId: sessionId,
             stripePaymentIntentId: `pi_mock_${sessionId}`,
             paymentMethod: "card",
@@ -175,20 +186,25 @@ export async function verifyPaymentSession(req, res, next) {
         message: "Payment successfully verified and recorded in payments collection",
         paymentStatus: "Paid",
         booking: { ...booking, paymentStatus: "Paid", status: "Confirmed" },
+        depositStatus,
+        depositCapturedAmount,
       });
     }
 
-    if (!process.env.STRIPE_SECRET_KEY || process.env.STRIPE_SECRET_KEY === "sk_test_placeholder") {
+    if (!isStripeConfigured()) {
       return res.status(400).json({ success: false, message: "Stripe key not configured" });
     }
 
+    const stripe = getStripeClient();
     const session = await stripe.checkout.sessions.retrieve(sessionId);
 
     if (session.payment_status === "paid") {
       const bId = session.metadata?.bookingId || bookingId || session.client_reference_id;
+      let booking = null;
+
       if (bId) {
         const query = { _id: new ObjectId(bId) };
-        const booking = await bookingsCollection.findOne(query);
+        booking = await bookingsCollection.findOne(query);
 
         const paidAt = new Date().toISOString();
         await bookingsCollection.updateOne(query, {
@@ -203,6 +219,7 @@ export async function verifyPaymentSession(req, res, next) {
 
         // Record in payments collection
         if (booking) {
+          const depositAmount = Number(booking.depositAmount ?? booking.securityDeposit ?? 0);
           await paymentsCollection.updateOne(
             { stripeSessionId: session.id },
             {
@@ -218,6 +235,11 @@ export async function verifyPaymentSession(req, res, next) {
                 rentalFee: booking.rentalFee,
                 serviceFee: booking.serviceFee,
                 securityDeposit: booking.securityDeposit,
+                depositAmount,
+                depositCurrency: booking.depositCurrency || "usd",
+                depositPaymentIntentId: booking.depositPaymentIntentId || null,
+                depositStatus: booking.depositStatus ?? "NONE",
+                depositCapturedAmount: Number(booking.depositCapturedAmount ?? 0),
                 stripeSessionId: session.id,
                 stripePaymentIntentId: session.payment_intent,
                 paymentMethod: "card",
@@ -235,6 +257,8 @@ export async function verifyPaymentSession(req, res, next) {
         success: true,
         message: "Payment successfully verified and confirmed",
         paymentStatus: "Paid",
+        depositStatus: booking?.depositStatus ?? "NONE",
+        depositCapturedAmount: Number(booking?.depositCapturedAmount ?? 0),
       });
     }
 
@@ -248,15 +272,42 @@ export async function verifyPaymentSession(req, res, next) {
   }
 }
 
+/**
+ * Helper to locate a booking corresponding to a deposit PaymentIntent event.
+ */
+async function findDepositBooking(bookingsCollection, paymentIntent) {
+  const isTaggedDeposit = paymentIntent.metadata?.isSecurityDeposit === "true";
+
+  // Match explicitly by depositPaymentIntentId first (most reliable)
+  const byIntentId = await bookingsCollection.findOne({
+    depositPaymentIntentId: paymentIntent.id,
+  });
+  if (byIntentId) {
+    return byIntentId;
+  }
+
+  // Fallback to metadata.bookingId only when explicitly tagged as a security deposit
+  const bookingId = paymentIntent.metadata?.bookingId;
+  if (isTaggedDeposit && bookingId) {
+    try {
+      return await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 // POST /api/payments/webhook
 export async function handleStripeWebhook(req, res) {
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
   if (!webhookSecret) {
-    // Webhooks are not used; verification is handled via verifyPaymentSession
     return res.status(200).json({ received: true, note: "Webhooks not configured" });
   }
 
   const sig = req.headers["stripe-signature"];
+  const stripe = getStripeClient();
 
   let event;
   try {
@@ -270,64 +321,99 @@ export async function handleStripeWebhook(req, res) {
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  if (event.type === "checkout.session.completed") {
-    const session = event.data.object;
-    const bookingId = session.metadata?.bookingId || session.client_reference_id;
+  // Idempotency: check if this Stripe event ID was already processed
+  const processedEventsCollection = getCollection("processed_stripe_events");
+  const existingEvent = await processedEventsCollection.findOne({
+    stripeEventId: event.id,
+  });
+  if (existingEvent) {
+    return res.status(200).json({ received: true, alreadyProcessed: true });
+  }
 
-    if (bookingId) {
-      try {
-        const bookingsCollection = getCollection("bookings");
-        const paymentsCollection = getCollection("payments");
-        const booking = await bookingsCollection.findOne({ _id: new ObjectId(bookingId) });
+  try {
+    const bookingsCollection = getCollection("bookings");
+    const paymentsCollection = getCollection("payments");
+    const nowIso = new Date().toISOString();
 
-        const paidAt = new Date().toISOString();
-        await bookingsCollection.updateOne(
-          { _id: new ObjectId(bookingId) },
-          {
-            $set: {
-              paymentStatus: "Paid",
-              status: "Confirmed",
-              stripePaymentIntentId: session.payment_intent,
-              paidAt,
-              updatedAt: paidAt,
-            },
-          }
-        );
+    if (
+      event.type === "payment_intent.amount_capturable_updated" ||
+      event.type === "payment_intent.succeeded" ||
+      event.type === "payment_intent.canceled"
+    ) {
+      const pi = event.data.object;
+      const booking = await findDepositBooking(bookingsCollection, pi);
 
-        if (booking) {
-          await paymentsCollection.updateOne(
-            { stripeSessionId: session.id },
-            {
-              $set: {
-                bookingId: booking._id.toString(),
-                customerId: booking.customerId,
-                customerName: booking.customerName,
-                customerEmail: booking.customerEmail,
-                ownerId: booking.ownerId,
-                equipmentId: booking.equipmentId,
-                equipmentTitle: booking.equipmentTitle,
-                amount: booking.totalAmount,
-                rentalFee: booking.rentalFee,
-                serviceFee: booking.serviceFee,
-                securityDeposit: booking.securityDeposit,
-                stripeSessionId: session.id,
-                stripePaymentIntentId: session.payment_intent,
-                paymentMethod: "card",
-                status: "succeeded",
-                paidAt,
-                createdAt: paidAt,
-              },
-            },
-            { upsert: true }
+      if (booking) {
+        const currency = booking.depositCurrency || pi.currency || "usd";
+        const depositAmount = Number(booking.depositAmount ?? booking.securityDeposit ?? 0);
+
+        if (event.type === "payment_intent.amount_capturable_updated") {
+          const updateFields = {
+            depositStatus: "AUTHORIZED",
+            depositPaymentIntentId: pi.id,
+            updatedAt: nowIso,
+          };
+
+          await bookingsCollection.updateOne({ _id: booking._id }, { $set: updateFields });
+          await paymentsCollection.updateMany(
+            { bookingId: booking._id.toString() },
+            { $set: updateFields }
           );
         }
 
-        console.log(`[Stripe Webhook] Booking ${bookingId} confirmed & recorded in payments collection.`);
-      } catch (dbErr) {
-        console.error("[Stripe Webhook DB Error]:", dbErr.message);
+        if (event.type === "payment_intent.succeeded") {
+          const capturedAmount = fromStripeAmount(pi.amount_received ?? 0, currency);
+          const nextStatus =
+            capturedAmount > 0 && depositAmount > 0 && capturedAmount < depositAmount
+              ? "PARTIALLY_CAPTURED"
+              : "CAPTURED";
+
+          const updateFields = {
+            depositStatus: nextStatus,
+            depositCapturedAmount: capturedAmount > 0 ? capturedAmount : depositAmount,
+            depositPaymentIntentId: pi.id,
+            depositCapturedAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          await bookingsCollection.updateOne({ _id: booking._id }, { $set: updateFields });
+          await paymentsCollection.updateMany(
+            { bookingId: booking._id.toString() },
+            { $set: updateFields }
+          );
+        }
+
+        if (event.type === "payment_intent.canceled") {
+          const updateFields = {
+            depositStatus: "RELEASED",
+            depositCapturedAmount: 0,
+            depositPaymentIntentId: pi.id,
+            depositReleasedAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          await bookingsCollection.updateOne({ _id: booking._id }, { $set: updateFields });
+          await paymentsCollection.updateMany(
+            { bookingId: booking._id.toString() },
+            { $set: updateFields }
+          );
+        }
       }
     }
-  }
 
-  res.status(200).json({ received: true });
+    // Record event as processed only after successful handling
+    await processedEventsCollection.insertOne({
+      stripeEventId: event.id,
+      type: event.type,
+      receivedAt: nowIso,
+    });
+
+    return res.status(200).json({ received: true });
+  } catch (err) {
+    console.error(`[Stripe Webhook Handler Error] (${event.type}):`, err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to process webhook event",
+    });
+  }
 }

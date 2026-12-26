@@ -1,6 +1,23 @@
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/db.js";
 import { sendBookingCompletedEmail } from "../services/email.service.js";
+import { findConflictingBooking, normalizeDateString } from "../utils/availability.js";
+import { evaluateServiceDue } from "./equipment.controller.js";
+import {
+  createDepositHold,
+  releaseDepositHold,
+  captureDepositHold,
+} from "../services/stripe.service.js";
+import { z } from "zod";
+
+const captureDepositSchema = z.object({
+  amount: z.number().finite().positive("Capture amount must be greater than 0").optional(),
+  reason: z
+    .string()
+    .trim()
+    .min(1, "Reason is required for deposit capture")
+    .max(500, "Reason must be 500 characters or fewer"),
+});
 
 // POST /api/bookings
 export async function createBooking(req, res, next) {
@@ -13,6 +30,8 @@ export async function createBooking(req, res, next) {
       deliveryAddress = "",
       notes = "",
       customerPhone = "",
+      depositAmount = 0,
+      depositCurrency = "usd",
     } = req.body;
 
     if (!equipmentId || !startDate || !endDate) {
@@ -67,14 +86,15 @@ export async function createBooking(req, res, next) {
     }
 
     // Check date collision with existing Confirmed or Active bookings
+    const normalizedStartDate = normalizeDateString(startDate) || start.toISOString().split("T")[0];
+    const normalizedEndDate = normalizeDateString(endDate) || end.toISOString().split("T")[0];
     const bookingsCollection = getCollection("bookings");
-    const conflict = await bookingsCollection.findOne({
-      equipmentId: equipmentId,
-      status: { $in: ["Confirmed", "Active"] },
-      $or: [
-        { startDate: { $lte: endDate }, endDate: { $gte: startDate } },
-      ],
-    });
+    const conflict = await findConflictingBooking(
+      bookingsCollection,
+      equipmentId,
+      normalizedStartDate,
+      normalizedEndDate
+    );
 
     if (conflict) {
       return res.status(409).json({
@@ -83,11 +103,17 @@ export async function createBooking(req, res, next) {
       });
     }
 
+    // Calculate rental totals
     const dailyRate = Number(equipment.pricePerDay || 0);
     const rentalFee = dailyRate * totalDays;
     const securityDeposit = Number(equipment.securityDeposit || 0);
+    const effectiveDepositAmount =
+      Number(depositAmount) > 0 ? Number(depositAmount) : securityDeposit;
+    const normalizedDepositCurrency = String(depositCurrency || "usd").toLowerCase();
     const serviceFee = Math.round(rentalFee * 0.05) || 10; // 5% marketplace service fee or min $10
     const totalAmount = rentalFee + securityDeposit + serviceFee;
+
+    const nowIso = new Date().toISOString();
 
     const newBooking = {
       equipmentId: equipmentId,
@@ -114,22 +140,102 @@ export async function createBooking(req, res, next) {
       notes,
       status: "Pending",
       paymentStatus: "Unpaid",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      // Security deposit tracking fields
+      depositAmount: effectiveDepositAmount,
+      depositCurrency: normalizedDepositCurrency,
+      depositPaymentIntentId: null,
+      depositStatus: "NONE",
+      depositCapturedAmount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     const result = await bookingsCollection.insertOne(newBooking);
+    const bookingIdStr = result.insertedId.toString();
 
-    // Increment booking counter on equipment
-    await equipmentCollection.updateOne(
-      { _id: equipObjId },
-      { $inc: { totalBookings: 1 } }
-    );
+    // Create a manual-capture PaymentIntent for the security deposit if applicable
+    let depositState = {
+      depositAmount: effectiveDepositAmount,
+      depositCurrency: normalizedDepositCurrency,
+      depositPaymentIntentId: null,
+      depositStatus: "NONE",
+      depositCapturedAmount: 0,
+    };
+
+    if (effectiveDepositAmount > 0) {
+      try {
+        const hold = await createDepositHold({
+          bookingId: bookingIdStr,
+          equipmentId,
+          customerId: req.user.id,
+          customerEmail: req.user.email,
+          depositAmount: effectiveDepositAmount,
+          depositCurrency: normalizedDepositCurrency,
+        });
+        depositState = {
+          depositAmount: hold.depositAmount,
+          depositCurrency: hold.depositCurrency,
+          depositPaymentIntentId: hold.depositPaymentIntentId,
+          depositStatus: hold.depositStatus,
+          depositCapturedAmount: hold.depositCapturedAmount,
+        };
+      } catch (depositErr) {
+        console.error(
+          `[Bookings Controller] Failed to create deposit hold for ${bookingIdStr}:`,
+          depositErr.message
+        );
+        depositState.depositStatus = "FAILED";
+      }
+
+      await bookingsCollection.updateOne(
+        { _id: result.insertedId },
+        {
+          $set: {
+            ...depositState,
+            updatedAt: new Date().toISOString(),
+          },
+        }
+      );
+
+      // Record deposit hold in payments collection for audit trail
+      const paymentsCollection = getCollection("payments");
+      await paymentsCollection.updateOne(
+        { bookingId: bookingIdStr, type: "deposit" },
+        {
+          $setOnInsert: {
+            bookingId: bookingIdStr,
+            type: "deposit",
+            customerId: req.user.id,
+            customerName: req.user.name || "Customer",
+            customerEmail: req.user.email,
+            ownerId: equipment.ownerId,
+            equipmentId: equipmentId,
+            equipmentTitle: equipment.title,
+            amount: depositState.depositAmount,
+            rentalFee,
+            serviceFee,
+            securityDeposit: depositState.depositAmount,
+            depositAmount: depositState.depositAmount,
+            depositCurrency: depositState.depositCurrency,
+            depositPaymentIntentId: depositState.depositPaymentIntentId,
+            depositStatus: depositState.depositStatus,
+            depositCapturedAmount: depositState.depositCapturedAmount,
+            stripeSessionId: "",
+            stripePaymentIntentId: depositState.depositPaymentIntentId,
+            paymentMethod: "card",
+            status: depositState.depositStatus,
+            createdAt: nowIso,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
+      );
+    }
 
     res.status(201).json({
       success: true,
       message: "Booking request created successfully",
-      data: { _id: result.insertedId, ...newBooking },
+      data: { _id: result.insertedId, ...newBooking, ...depositState },
     });
   } catch (err) {
     next(err);
@@ -373,6 +479,195 @@ export async function updateBookingStatus(req, res, next) {
     res.status(200).json({
       success: true,
       message: `Booking status updated to "${status}"`,
+      data: updated,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /api/bookings/:id/deposit/release
+// Cancels/releases an uncaptured security deposit hold (Owner or Admin only)
+export async function releaseDeposit(req, res, next) {
+  try {
+    const { id } = req.params;
+    let query;
+    try {
+      query = { _id: new ObjectId(id) };
+    } catch {
+      return res.status(400).json({ success: false, message: "Invalid booking ID format" });
+    }
+
+    const bookingsCollection = getCollection("bookings");
+    const existing = await bookingsCollection.findOne(query);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const isAdmin = (req.user.role || "").toLowerCase() === "admin";
+    if (existing.ownerId !== req.user.id && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to release the deposit for this booking",
+      });
+    }
+
+    if (existing.depositStatus !== "AUTHORIZED") {
+      return res.status(400).json({
+        success: false,
+        message: `Deposit hold cannot be released from status "${existing.depositStatus || "NONE"}"`,
+      });
+    }
+
+    if (existing.depositPaymentIntentId) {
+      await releaseDepositHold({
+        paymentIntentId: existing.depositPaymentIntentId,
+        reason: "Equipment returned intact",
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    await bookingsCollection.updateOne(query, {
+      $set: {
+        depositStatus: "RELEASED",
+        depositCapturedAmount: 0,
+        depositReleasedAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+
+    const paymentsCollection = getCollection("payments");
+    await paymentsCollection.updateMany(
+      { bookingId: existing._id.toString() },
+      {
+        $set: {
+          depositStatus: "RELEASED",
+          depositCapturedAmount: 0,
+          updatedAt: nowIso,
+        },
+      }
+    );
+
+    const updated = await bookingsCollection.findOne(query);
+
+    res.status(200).json({
+      success: true,
+      message: "Security deposit hold released successfully",
+      data: updated,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// POST /api/bookings/:id/deposit/capture
+// Captures full or partial security deposit hold (Owner or Admin only)
+export async function captureDeposit(req, res, next) {
+  try {
+    const { id } = req.params;
+    const parsed = captureDepositSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      return res.status(400).json({
+        success: false,
+        message: firstIssue?.message || "Invalid capture payload",
+      });
+    }
+
+    const { amount, reason } = parsed.data;
+
+    let query;
+    try {
+      query = { _id: new ObjectId(id) };
+    } catch {
+      return res.status(400).json({ success: false, message: "Invalid booking ID format" });
+    }
+
+    const bookingsCollection = getCollection("bookings");
+    const existing = await bookingsCollection.findOne(query);
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const isAdmin = (req.user.role || "").toLowerCase() === "admin";
+    if (existing.ownerId !== req.user.id && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to capture the deposit for this booking",
+      });
+    }
+
+    if (existing.depositStatus !== "AUTHORIZED") {
+      return res.status(400).json({
+        success: false,
+        message: `Deposit hold cannot be captured from status "${existing.depositStatus || "NONE"}"`,
+      });
+    }
+
+    const depositAmount = Number(existing.depositAmount ?? existing.securityDeposit ?? 0);
+    if (depositAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "This booking does not have a security deposit hold to capture",
+      });
+    }
+
+    const captureAmount = amount !== undefined ? Number(amount) : depositAmount;
+    if (captureAmount > depositAmount) {
+      return res.status(400).json({
+        success: false,
+        message: `Capture amount (${captureAmount}) cannot exceed deposit amount (${depositAmount})`,
+      });
+    }
+
+    let finalCapturedAmount = captureAmount;
+    if (existing.depositPaymentIntentId) {
+      const captureResult = await captureDepositHold({
+        paymentIntentId: existing.depositPaymentIntentId,
+        amount: captureAmount,
+        currency: existing.depositCurrency || "usd",
+        reason,
+      });
+      finalCapturedAmount = captureResult.capturedAmount;
+    }
+
+    const nextStatus =
+      finalCapturedAmount < depositAmount ? "PARTIALLY_CAPTURED" : "CAPTURED";
+    const nowIso = new Date().toISOString();
+
+    await bookingsCollection.updateOne(query, {
+      $set: {
+        depositStatus: nextStatus,
+        depositCapturedAmount: finalCapturedAmount,
+        depositCaptureReason: reason,
+        depositCapturedAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+
+    const paymentsCollection = getCollection("payments");
+    await paymentsCollection.updateMany(
+      { bookingId: existing._id.toString() },
+      {
+        $set: {
+          depositStatus: nextStatus,
+          depositCapturedAmount: finalCapturedAmount,
+          depositCaptureReason: reason,
+          updatedAt: nowIso,
+        },
+      }
+    );
+
+    const updated = await bookingsCollection.findOne(query);
+
+    res.status(200).json({
+      success: true,
+      message:
+        nextStatus === "CAPTURED"
+          ? "Security deposit captured in full successfully"
+          : "Security deposit partially captured successfully",
       data: updated,
     });
   } catch (err) {
