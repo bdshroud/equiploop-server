@@ -2,6 +2,7 @@ import express from "express";
 import {
   getAllEquipment,
   getFeaturedEquipment,
+  getUnavailableEquipment,
   getEquipmentById,
   createEquipment,
   updateEquipment,

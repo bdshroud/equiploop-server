@@ -205,3 +205,7 @@ export function initOverdueLifecycleCron() {
     "[Overdue Lifecycle] Hourly overdue‑tracking job initialized (runs at minute 0 of every hour)"
   );
 }
+
+// Backward-compatible aliases expected by src/index.js
+export const initBookingCron = initOverdueLifecycleCron;
+export const runBookingCompletionJob = runOverdueLifecycleJob;

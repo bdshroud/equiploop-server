@@ -8,16 +8,29 @@ import {
   releaseDepositHold,
   captureDepositHold,
 } from "../services/stripe.service.js";
-import { z } from "zod";
+function validateCaptureDepositPayload(body) {
+  if (!body || typeof body !== "object") {
+    return { success: false, message: "Invalid capture payload" };
+  }
 
-const captureDepositSchema = z.object({
-  amount: z.number().finite().positive("Capture amount must be greater than 0").optional(),
-  reason: z
-    .string()
-    .trim()
-    .min(1, "Reason is required for deposit capture")
-    .max(500, "Reason must be 500 characters or fewer"),
-});
+  let amount;
+  if (body.amount !== undefined) {
+    if (typeof body.amount !== "number" || !Number.isFinite(body.amount) || body.amount <= 0) {
+      return { success: false, message: "Capture amount must be greater than 0" };
+    }
+    amount = body.amount;
+  }
+
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (reason.length < 1) {
+    return { success: false, message: "Reason is required for deposit capture" };
+  }
+  if (reason.length > 500) {
+    return { success: false, message: "Reason must be 500 characters or fewer" };
+  }
+
+  return { success: true, data: { amount, reason } };
+}
 
 // POST /api/bookings
 export async function createBooking(req, res, next) {
@@ -566,12 +579,11 @@ export async function releaseDeposit(req, res, next) {
 export async function captureDeposit(req, res, next) {
   try {
     const { id } = req.params;
-    const parsed = captureDepositSchema.safeParse(req.body);
+    const parsed = validateCaptureDepositPayload(req.body);
     if (!parsed.success) {
-      const firstIssue = parsed.error.issues[0];
       return res.status(400).json({
         success: false,
-        message: firstIssue?.message || "Invalid capture payload",
+        message: parsed.message || "Invalid capture payload",
       });
     }
 

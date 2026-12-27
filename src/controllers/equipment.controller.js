@@ -1,15 +1,21 @@
 import { ObjectId } from "mongodb";
 import { getCollection } from "../config/db.js";
 import { sendBookingCompletedEmail } from "../services/email.service.js";
-import { findConflictingBooking, normalizeDateString } from "../utils/availability.js";
+import {
+  findConflictingBooking,
+  getUnavailableEquipmentIds,
+  isValidDateRange,
+  normalizeDateString,
+} from "../utils/availability.js";
 
 /** Check if [startDate, endDate] overlaps any Confirmed/Active booking OR maintenance window */
-function checkOverlap(
-  startDate: string,
-  endDate: string,
-  bookingsCollection: ReturnType<typeof getCollection>["findOne"],
-  maintenanceWindows: { startDate: string; endDate: string }[]
-): { conflict: boolean; reason: string } {
+async function checkOverlap(
+  startDate,
+  endDate,
+  bookingsCollection,
+  equipmentId,
+  maintenanceWindows = []
+) {
   const start = new Date(startDate);
   const end = new Date(endDate);
   if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) {
@@ -17,21 +23,22 @@ function checkOverlap(
   }
 
   // 1) Check existing bookings
-  const conflict = bookingsCollection.findOne({
-    equipmentId: "",
-    status: { $in: ["Confirmed", "Active"] },
-    $or: [{ startDate: { $lte: endDate }, endDate: { $gte: startDate } }],
-  });
+  const conflict = await findConflictingBooking(
+    bookingsCollection,
+    equipmentId,
+    startDate,
+    endDate
+  );
   if (conflict) {
     return { conflict: true, reason: "Equipment already booked for these dates" };
   }
 
   // 2) Check maintenance windows
-  for (const mw of maintenanceWindows) {
+  const windows = Array.isArray(maintenanceWindows) ? maintenanceWindows : [];
+  for (const mw of windows) {
     const mwStart = new Date(mw.startDate);
     const mwEnd = new Date(mw.endDate);
     if (!isNaN(mwStart.getTime()) && !isNaN(mwEnd.getTime())) {
-      // Overlap condition: new range starts before window ends AND new range ends after window starts
       if (start <= mwEnd && end >= mwStart) {
         return {
           conflict: true,
@@ -46,8 +53,190 @@ function checkOverlap(
 
 /* ──────────────────────────────────────── 
    GET /api/equipment
-   (truncated – existing code unchanged)
    ──────────────────────────────────────── */
+export async function getAllEquipment(req, res, next) {
+  try {
+    const {
+      search,
+      category,
+      rentalType,
+      location,
+      minPrice,
+      maxPrice,
+      rating,
+      availability,
+      sort = "newest",
+      page = 1,
+      limit = 12,
+      ownerId,
+      status,
+    } = req.query;
+
+    const query = {};
+
+    // By default, public queries only see "Approved" equipment
+    if (status) {
+      query.status = status;
+    } else if (!ownerId) {
+      query.status = "Approved";
+    }
+
+    if (ownerId) {
+      query.ownerId = ownerId;
+    }
+
+    if (category && category !== "All") {
+      query.category = { $regex: new RegExp(`^${category}$`, "i") };
+    }
+
+    if (rentalType && rentalType !== "All") {
+      query.rentalType = { $regex: new RegExp(`^${rentalType}$`, "i") };
+    }
+
+    if (location && location.trim() !== "") {
+      const loc = location.trim();
+      query.$or = query.$or || [];
+      query.$or.push(
+        { "location.city": { $regex: loc, $options: "i" } },
+        { "location.state": { $regex: loc, $options: "i" } },
+        { "location.address": { $regex: loc, $options: "i" } },
+        { locationString: { $regex: loc, $options: "i" } }
+      );
+    }
+
+    if (availability !== undefined && availability !== "") {
+      query.availability = availability === "true" || availability === true;
+    }
+
+    if (minPrice || maxPrice) {
+      query.pricePerDay = {};
+      if (minPrice) query.pricePerDay.$gte = Number(minPrice);
+      if (maxPrice) query.pricePerDay.$lte = Number(maxPrice);
+    }
+
+    if (rating) {
+      query.rating = { $gte: Number(rating) };
+    }
+
+    // Search by Equipment Name / Title or Location
+    if (search && search.trim() !== "") {
+      const searchTerm = search.trim();
+      const searchConditions = [
+        { title: { $regex: searchTerm, $options: "i" } },
+        { equipmentName: { $regex: searchTerm, $options: "i" } },
+        { description: { $regex: searchTerm, $options: "i" } },
+        { category: { $regex: searchTerm, $options: "i" } },
+        { brand: { $regex: searchTerm, $options: "i" } },
+        { model: { $regex: searchTerm, $options: "i" } },
+        { "location.city": { $regex: searchTerm, $options: "i" } },
+        { "location.state": { $regex: searchTerm, $options: "i" } },
+      ];
+
+      if (query.$or) {
+        query.$and = [{ $or: query.$or }, { $or: searchConditions }];
+        delete query.$or;
+      } else {
+        query.$or = searchConditions;
+      }
+    }
+
+    let sortOptions = { createdAt: -1 };
+    if (sort === "price-asc") {
+      sortOptions = { pricePerDay: 1 };
+    } else if (sort === "price-desc") {
+      sortOptions = { pricePerDay: -1 };
+    } else if (sort === "rating-desc") {
+      sortOptions = { rating: -1, totalReviews: -1 };
+    } else if (sort === "popular") {
+      sortOptions = { totalBookings: -1, rating: -1 };
+    } else if (sort === "recently-added" || sort === "newest") {
+      sortOptions = { createdAt: -1 };
+    }
+
+    const pageNum = Math.max(1, parseInt(page, 10));
+    const pageSize = Math.max(1, Math.min(100, parseInt(limit, 10)));
+    const skip = (pageNum - 1) * pageSize;
+
+    const equipmentCollection = getCollection("equipment");
+    const totalCount = await equipmentCollection.countDocuments(query);
+
+    const items = await equipmentCollection
+      .find(query)
+      .sort(sortOptions)
+      .skip(skip)
+      .limit(pageSize)
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      data: items,
+      pagination: {
+        total: totalCount,
+        page: pageNum,
+        limit: pageSize,
+        totalPages: Math.ceil(totalCount / pageSize),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/* ──────────────────────────────────────── 
+   GET /api/equipment/featured
+   ──────────────────────────────────────── */
+export async function getFeaturedEquipment(req, res, next) {
+  try {
+    const equipmentCollection = getCollection("equipment");
+    const items = await equipmentCollection
+      .find({ status: "Approved" })
+      .sort({ rating: -1, totalReviews: -1, createdAt: -1 })
+      .limit(6)
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      data: items,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/* ──────────────────────────────────────── 
+   GET /api/equipment/availability
+   ──────────────────────────────────────── */
+export async function getUnavailableEquipment(req, res, next) {
+  try {
+    const { startDate, endDate } = req.query;
+    if (!startDate || !endDate || !isValidDateRange(String(startDate), String(endDate))) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid startDate and endDate query parameters are required (startDate <= endDate).",
+      });
+    }
+
+    const start = normalizeDateString(String(startDate));
+    const end = normalizeDateString(String(endDate));
+    const bookingsCollection = getCollection("bookings");
+    const unavailableEquipmentIds = await getUnavailableEquipmentIds(
+      bookingsCollection,
+      start,
+      end
+    );
+
+    res.status(200).json({
+      success: true,
+      data: {
+        startDate: start,
+        endDate: end,
+        unavailableEquipmentIds,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
 
 /* ──────────────────────────────────────── 
    GET /api/equipment/:id
@@ -406,10 +595,11 @@ export async function createEquipmentMaintenanceWindow(req, res, next) {
     const normalizedStart = normalizeDateString(startDate);
     const normalizedEnd = normalizeDateString(endDate);
 
-    const { conflict } = checkOverlap(
+    const { conflict } = await checkOverlap(
       normalizedStart,
       normalizedEnd,
       bookingsCollection,
+      id,
       existing.maintenanceWindows
     );
 
@@ -533,7 +723,7 @@ export async function createEquipmentMaintenanceLog(req, res, next) {
     await equipmentCollection.updateOne(query, { $push: { maintenanceLogs: newLog } });
 
     // Re-evaluate service due status
-    await evaluateServiceDue(equipmentCollection, existing, newLog);
+    await updateServiceDueStatus(equipmentCollection, existing, newLog);
 
     res.status(201).json({
       success: true,
@@ -546,25 +736,16 @@ export async function createEquipmentMaintenanceLog(req, res, next) {
 }
 
 /* ──────────────────────────────────────── 
-   Helper: evaluateServiceDue
+   Helper: updateServiceDueStatus
    ──────────────────────────────────────── */
-async function evaluateServiceDue(
-  equipmentCollection: ReturnType<typeof getCollection>["findOne"],
-  existing: any,
-  newLog?: any
-) {
-  // Reset service status to OK first
+async function updateServiceDueStatus(equipmentCollection, existing, _newLog) {
   let serviceStatus = "OK";
 
-  // If serviceIntervalHours is configured and operatingHours >= threshold, mark MAINTENANCE_DUE
   if (existing.serviceIntervalHours !== null && existing.serviceIntervalHours > 0) {
     if (existing.operatingHours >= existing.serviceIntervalHours) {
       serviceStatus = "MAINTENANCE_DUE";
     }
   }
-
-  // If a new log was just added, reset the operatingHours counter to 0 (or keep existing logic)
-  // Here we simply keep the existing operatingHours; the threshold check above determines the status
 
   await equipmentCollection.updateOne(
     { _id: existing._id },
@@ -577,8 +758,8 @@ async function evaluateServiceDue(
    ──────────────────────────────────────── */
 export const evaluateServiceDue = {
   onNewBookingOverdue: async function (
-    equipmentId: string,
-    { operatingHours, serviceIntervalHours }: { operatingHours: number; serviceIntervalHours?: number | null }
+    equipmentId,
+    { operatingHours, serviceIntervalHours } = {}
   ) {
     try {
       const equipmentCollection = getCollection("equipment");
